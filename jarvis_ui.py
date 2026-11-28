@@ -3260,6 +3260,34 @@ def build_jarvis_ui(app):
         except Exception as exc:
             print("pause_wake error:", exc)
 
+    def guard_begin():
+        """V3: har sunne par chup-timeout aur watchdog ka naya round (main.py ka listen_guard_*)."""
+        try:
+            fn = getattr(app, "listen_guard_begin", None)
+            if fn is not None:
+                fn()
+        except Exception as exc:
+            print("listen guard begin error:", exc)
+
+    def guard_stop():
+        try:
+            fn = getattr(app, "listen_guard_stop", None)
+            if fn is not None:
+                fn()
+        except Exception as exc:
+            print("listen guard stop error:", exc)
+
+    def clear_listen_wait():
+        """V4: bolna khatam hone ke intezaar wala purana listen() radd karo (warna orb ke baad dobara chalta hai)."""
+        ev = ai.get("listen_wait_ev")
+        if ev is not None:
+            try:
+                ev.cancel()
+            except Exception:
+                pass
+            ai["listen_wait_ev"] = None
+        ai["listen_wait"] = False
+
     original_listen = getattr(app, "listen", None)
     if original_listen is not None:
         def listen(*args):
@@ -3273,12 +3301,14 @@ def build_jarvis_ui(app):
 
                     def go():
                         ai["listen_wait"] = False
+                        ai["listen_wait_ev"] = None
                         listen()
 
-                    when_speech_done(go, 60.0)
+                    ai["listen_wait_ev"] = when_speech_done(go, 60.0)
                 return None
             pause_wake()
             mute_beep()
+            guard_begin()
             return original_listen(*args)
 
         app.listen = listen
@@ -3290,6 +3320,7 @@ def build_jarvis_ui(app):
                 return None
             pause_wake()
             mute_beep()
+            guard_begin()
             return original_listen_again(*args)
 
         app.listen_again = listen_again
@@ -3370,6 +3401,7 @@ def build_jarvis_ui(app):
         ai["gen"] += 1                      # chal raha AI jawab radd
         ai["busy"] = False
         cancel_relisten()
+        clear_listen_wait()
         try:
             if speaker is not None:
                 speaker.stop()
@@ -3466,7 +3498,8 @@ def build_jarvis_ui(app):
         mic["on"] = False
         mic_btn.set_on(False)
         cancel_relisten()
-        ai["listen_wait"] = False
+        clear_listen_wait()
+        guard_stop()
         try:
             rec = getattr(app, "speech_recognizer", None)
             if rec is not None:
@@ -3479,12 +3512,27 @@ def build_jarvis_ui(app):
             status.color = MUTED
 
     def on_mic(*_):
-        if mic["on"]:
-            stop_mic()
-        else:
+        # V4: Jarvis bol raha ho ya soch raha ho, ya mic pehle se off ho: ek hi tap me sab chup + turant sunna.
+        # Sirf tab (Jarvis chup, mic sun raha) tap = mic band.
+        try:
+            busy = bool(tts_busy()) or bool(ai.get("busy"))
+        except Exception:
+            busy = False
+        if busy or not mic["on"]:
             start_listening()
+        else:
+            stop_mic()
 
     mic_btn.bind(on_release=on_mic)
+
+    def on_listen_giveup(reason, msg):
+        """V3: chup rehne/atke mic par main.py ne give-up kiya: mic off, orb idle, saaf message."""
+        stop_mic(quiet=True)
+        status.text = msg
+        status.color = MUTED
+
+    app.on_listen_giveup = on_listen_giveup
+    app.listen_allowed = lambda: bool(mic["on"] and not cm["on"] and not ai.get("busy") and not tts_busy())
 
     # ----------------------------------------------------------- CAMERA ----
     def vision_parse(text):
@@ -3548,6 +3596,7 @@ def build_jarvis_ui(app):
         gen = ai["gen"]
         ai["from_typed"] = bool(cm["on"])
         cancel_relisten()
+        guard_stop()
         try:
             rec = getattr(app, "speech_recognizer", None)
             if rec is not None:
