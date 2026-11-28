@@ -85,6 +85,8 @@ public class JarvisOverlayService extends Service {
     private String lastCmdText = "";
     private long lastCmdAt = 0;
     private int recErr = 0;                   // mic ke lagataar galat error: kuch baar chup-chaap dobara koshish
+    private int silentRounds = 0;             // lagataar "kuch nahi suna" round (2 par give-up, anant nahi)
+    private boolean retryStart = false;       // True = yeh sunna error ke baad apne aap dobara ho raha hai (ginti jaari)
     private final Runnable listenFallback = new Runnable() {
         @Override
         public void run() {
@@ -238,6 +240,8 @@ public class JarvisOverlayService extends Service {
     }
 
     private void beginSession() {
+        retryStart = false;                   // aap ne bulaya: chup ki ginti naye sire se
+        silentRounds = 0;
         if (!session) {
             session = true;
             alive = true;
@@ -999,6 +1003,11 @@ public class JarvisOverlayService extends Service {
     };
 
     private void startListening() {
+        if (retryStart) {
+            retryStart = false;               // error ke baad apne aap dobara: chup ki ginti jaari
+        } else {
+            silentRounds = 0;                 // aap ne ya jawab ke baad naya sunna: ginti zero
+        }
         cancelClose();
         speakGen++;
         main.removeCallbacks(listenFallback);
@@ -1078,6 +1087,7 @@ public class JarvisOverlayService extends Service {
 
         @Override
         public void onBeginningOfSpeech() {
+            silentRounds = 0;                 // aap bolne lage
         }
 
         @Override
@@ -1104,7 +1114,19 @@ public class JarvisOverlayService extends Service {
             }
             if (error == SpeechRecognizer.ERROR_NO_MATCH
                     || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                // kuch nahi bola: chup-chaap dobara sunte raho (so mat jao, kuch bolo mat)
+                silentRounds++;
+                if (silentRounds >= 2) {
+                    // 2 lagataar chup round: "Listening..." par atke mat raho, saaf message do aur band ho jao
+                    silentRounds = 0;
+                    retryStart = false;
+                    listenAfterSpeech = false;
+                    main.removeCallbacks(listenFallback);
+                    setStatus("Kuch sunai nahi diya. Dobara bulaiye.", MODE_IDLE);
+                    scheduleClose(4000);
+                    return;
+                }
+                // pehli chup: ek baar chup-chaap dobara sunte hain
+                retryStart = true;
                 main.postDelayed(new Runnable() {
                     @Override
                     public void run() {
@@ -1127,6 +1149,7 @@ public class JarvisOverlayService extends Service {
                 } catch (Exception ignored) {
                 }
                 recognizer = null;
+                retryStart = true;
                 main.postDelayed(new Runnable() {
                     @Override
                     public void run() {
@@ -1151,12 +1174,16 @@ public class JarvisOverlayService extends Service {
                 onError(SpeechRecognizer.ERROR_NO_MATCH);
                 return;
             }
+            silentRounds = 0;
             handleCommand(pickBest(list));
         }
 
         @Override
         public void onPartialResults(Bundle partial) {
             ArrayList<String> list = partial.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+            if (list != null && !list.isEmpty()) {
+                silentRounds = 0;
+            }
             if (list != null && !list.isEmpty() && heardView != null) {
                 heardView.setText(list.get(0));
             }
