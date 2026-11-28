@@ -666,10 +666,20 @@ public class JarvisOverlayService extends Service {
         }
     };
 
-    /** Tap: so raha ho to jagao (sunna shuru), jaag raha ho to sula do. */
+    /**
+     * Tap: so raha ho to jagao (sunna shuru). Jaag raha ho aur Jarvis bol raha ya soch raha ho to saari awaaz
+     * aur purana jawab radd karke turant sunna shuru (V4-b). Sun raha/chup ho to sula do. Agent chal raha ho
+     * to pehle jaisa: sab band.
+     */
     private void onBubbleTap() {
         if (session) {
-            shutdown();
+            if (agActive || agAwaitTask) {
+                shutdown();
+            } else if (speaking || mode == MODE_THINK) {
+                startListening();
+            } else {
+                shutdown();
+            }
         } else {
             onWakeWord();
         }
