@@ -6,6 +6,7 @@ import ast
 import math
 import operator
 import threading
+import time
 from kivy.metrics import dp
 from kivy.uix.label import Label
 from kivy.uix.boxlayout import BoxLayout
@@ -57,6 +58,15 @@ class MainThreadRunnable(PythonJavaClass):
             print("Main thread error:", e)
 
 
+def _retry_plan(error):
+    """Recognizer error ke baad: (kitni der me dobara sunna, status message ya None). Pehle jaisa hi."""
+    if error == 5:
+        return 0.5, None
+    if error in (6, 7, 8, 9):
+        return 0.8, None
+    return 1, "Dobara boliye..."
+
+
 class RecognitionListener(PythonJavaClass):
     __javainterfaces__ = ["android/speech/RecognitionListener"]
 
@@ -64,17 +74,28 @@ class RecognitionListener(PythonJavaClass):
         super().__init__()
         self.app = app
 
+    def _guard(self, name, *args):
+        """VoiceAssistant ke listen_guard_* (timeout/watchdog) ko bulao; koi galti listener ko na tode."""
+        try:
+            fn = getattr(self.app, name, None)
+            if fn is not None:
+                return fn(*args)
+        except Exception as e:
+            print("Listen guard error:", name, e)
+        return None
+
     @java_method("(Landroid/os/Bundle;)V")
     def onReadyForSpeech(self, params):
         self.app.set_status("Listening...")
+        self._guard("listen_guard_touch")
 
     @java_method("()V")
     def onBeginningOfSpeech(self):
-        pass
+        self._guard("listen_guard_speech")       # aap bolne lage: chup ki ginti zero
 
     @java_method("(F)V")
     def onRmsChanged(self, rmsdB):
-        pass
+        self._guard("listen_guard_touch")        # mic zinda hai (watchdog ke liye)
 
     @java_method("([B)V")
     def onBufferReceived(self, buffer):
@@ -82,32 +103,26 @@ class RecognitionListener(PythonJavaClass):
 
     @java_method("()V")
     def onEndOfSpeech(self):
-        pass
+        self._guard("listen_guard_touch")
+
+    def _on_error(self, error):
+        decision = self._guard("listen_guard_error", error)
+        if decision is False:
+            return                               # give-up ho chuka: ab koi aur retry nahi
+        if decision is None:
+            decision = _retry_plan(error)        # guard nahi mila: pehle wala tareeka
+        delay, msg = decision
+        if msg:
+            self.app.set_status(msg)
+        Clock.schedule_once(
+            lambda dt: self.app.listen_again(),
+            delay
+        )
 
     @java_method("(I)V")
     def onError(self, error):
         print("Speech error:", error)
-
-        if error == 5:
-            Clock.schedule_once(
-                lambda dt: self.app.listen_again(),
-                0.5
-            )
-            return
-
-        if error in (6, 7, 8, 9):
-            Clock.schedule_once(
-                lambda dt: self.app.listen_again(),
-                0.8
-            )
-            return
-
-        self.app.set_status("Dobara boliye...")
-
-        Clock.schedule_once(
-            lambda dt: self.app.listen_again(),
-            1
-        )
+        self._on_error(error)
 
     @java_method("(Landroid/os/Bundle;)V")
     def onResults(self, results):
@@ -127,7 +142,11 @@ class RecognitionListener(PythonJavaClass):
                     text
                 )
 
+                self._guard("listen_guard_speech")
+                self._guard("listen_guard_stop")  # result mila: watchdog band, jawab ke time ghadi na chale
                 self.app.process_command(text)
+            else:
+                self._on_error(7)                 # khali result: "kuch nahi suna" jaisa gino, atke nahi
 
         except Exception as e:
             print(
@@ -137,7 +156,7 @@ class RecognitionListener(PythonJavaClass):
 
     @java_method("(Landroid/os/Bundle;)V")
     def onPartialResults(self, results):
-        pass
+        self._guard("listen_guard_speech")
 
     @java_method("(ILandroid/os/Bundle;)V")
     def onEvent(
@@ -934,6 +953,147 @@ class VoiceAssistant(App):
                 print("Stop listening error:", e)
 
         self.run_on_android_thread(stop)
+
+    # ========================================================
+    # LISTEN GUARD (V3): chup rehne par timeout + atke hue mic ka watchdog
+    # ========================================================
+    # Niyam:
+    #  - chup ginti: sirf recognizer ke error 6/7 par badhti hai; 2 lagatar par give-up.
+    #  - watchdog: sirf jab 15 second tak recognizer ka KOI callback na aaye; yeh bhi 1 chup round gina jata hai.
+    #  - har sunna (listen_guard_begin) naya token (gen) banata hai; purana timer naye ko nahi tod sakta.
+    #  - give-up sirf ek baar; result milte hi watchdog band (jawab ke time ghadi nahi chalti).
+    LISTEN_SILENT_MAX = 2
+    LISTEN_ERR_MAX = 3
+    LISTEN_WATCH_SEC = 15.0
+
+    def _guard_state(self):
+        g = getattr(self, "_lg", None)
+        if g is None:
+            g = {"gen": 0, "silent": 0, "errs": 0, "last": 0.0, "ev": None,
+                 "giving_up": False, "retry": False, "retry_at": 0.0}
+            self._lg = g
+        return g
+
+    def listen_guard_begin(self):
+        """Har sunna shuru hone par (jarvis_ui ke listen/listen_again se) chalta hai."""
+        g = self._guard_state()
+        now = time.monotonic()
+        if g["retry"] and now - g["retry_at"] < 3.0:
+            g["retry"] = False                   # error ke baad apne aap dobara: ginti jaari rakho
+        else:
+            g["retry"] = False
+            g["silent"] = 0                      # aap ne ya jawab ke baad naya sunna: ginti zero
+            g["errs"] = 0
+        g["giving_up"] = False
+        g["gen"] += 1
+        g["last"] = now
+        if g["ev"] is not None:
+            g["ev"].cancel()
+        gen = g["gen"]
+        g["ev"] = Clock.schedule_interval(
+            lambda dt: self._listen_watch_tick(gen), 1.0
+        )
+
+    def listen_guard_touch(self):
+        self._guard_state()["last"] = time.monotonic()
+
+    def listen_guard_speech(self):
+        g = self._guard_state()
+        g["silent"] = 0
+        g["errs"] = 0
+        g["last"] = time.monotonic()
+
+    def listen_guard_stop(self):
+        g = self._guard_state()
+        g["gen"] += 1
+        ev = g["ev"]
+        g["ev"] = None
+        if ev is not None:
+            try:
+                ev.cancel()
+            except Exception:
+                pass
+
+    def listen_guard_error(self, error):
+        """Recognizer error: (delay, message) = dobara koshish, False = give-up ho gaya."""
+        g = self._guard_state()
+        if g["giving_up"]:
+            return False
+        if error == 9:
+            self.listen_giveup("permission")
+            return False
+        plan = _retry_plan(error)
+        if error in (6, 7):
+            g["silent"] += 1
+            if g["silent"] >= self.LISTEN_SILENT_MAX:
+                self.listen_giveup("silent")
+                return False
+        else:
+            g["errs"] += 1
+            if g["errs"] > self.LISTEN_ERR_MAX:
+                self.listen_giveup("busy" if error in (5, 8) else "error")
+                return False
+        g["retry"] = True
+        g["retry_at"] = time.monotonic()
+        return plan
+
+    def _listen_watch_tick(self, gen):
+        g = self._guard_state()
+        if gen != g["gen"] or g["giving_up"]:
+            return False
+        try:
+            allowed = getattr(self, "listen_allowed", None)
+            if allowed is not None and not allowed():
+                self.listen_guard_stop()         # mic ab sunne ka nahi (band/bol raha/soch raha): chup-chaap ruk jao
+                return False
+        except Exception:
+            pass
+        if time.monotonic() - g["last"] < self.LISTEN_WATCH_SEC:
+            return True
+        # recognizer ne 15 second kuch nahi kaha: atka hua
+        self.listen_guard_stop()
+        g["silent"] += 1
+        if g["silent"] >= self.LISTEN_SILENT_MAX:
+            self.listen_giveup("stuck")
+            return False
+        g["retry"] = True
+        g["retry_at"] = time.monotonic()
+        self.set_status("Mic dobara shuru kar raha hoon...")
+        self.listen_again()
+        return False
+
+    def listen_giveup(self, reason):
+        g = self._guard_state()
+        if g["giving_up"]:
+            return
+        g["giving_up"] = True
+        g["retry"] = False
+        self.listen_guard_stop()
+        messages = {
+            "silent": "Kuch sunai nahi diya. Bolne ke liye mic ya orb dabaiye.",
+            "stuck": "Mic se koi jawab nahi aaya. Bolne ke liye mic ya orb dabaiye.",
+            "permission": "Mic ki permission nahi hai. Settings me Allow kijiye.",
+            "busy": "Mic abhi busy hai. Thodi der baad mic ya orb dabaiye.",
+            "error": "Mic me dikkat aayi. Mic ya orb dabakar dobara try kijiye.",
+        }
+        msg = messages.get(reason, messages["error"])
+        rec = self.speech_recognizer
+        if rec is not None:
+            def cancel_rec():
+                try:
+                    rec.cancel()
+                except Exception:
+                    pass
+            self.run_on_android_thread(cancel_rec)
+        self.set_status(msg)
+        hook = getattr(self, "on_listen_giveup", None)
+        if hook is not None:
+            def call_hook(dt):
+                try:
+                    hook(reason, msg)
+                except Exception as e:
+                    print("Listen giveup hook error:", e)
+            Clock.schedule_once(call_hook, 0)
 
     # ========================================================
     # OPEN INTENT
